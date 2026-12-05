@@ -207,3 +207,85 @@ def _summarise(chi2, dof, params, prefix):
     out['best_index'] = best
     out.loc[~np.isfinite(red), :] = np.nan
     return out.rename(columns={'best_index': f'{prefix}_best_index'})
+
+
+# ---------------------------------------------------------------------------
+# SPIFF spectral-type templates (Zenodo 19051216)
+# ---------------------------------------------------------------------------
+
+TEMPLATE_ZIPS = {'hybrid': '/Users/gizis/data/SPIFF/spiff_templates_hybrid_csv.zip',
+                 'raw': '/Users/gizis/data/SPIFF/spiff_templates_raw_csv.zip'}
+
+
+def template_label(member):
+    """'.../L5 β_γ_raw_spherex_standard.csv' -> 'L5 β/γ'; 'd_sdL8_...' -> 'd/sdL8'."""
+    name = member.split('/')[-1]
+    name = re.sub(r'(_raw)?_spherex_standard\.csv$', '', name)
+    return name.replace('_', '/')
+
+
+def template_table(labels):
+    """Parse template labels: num (M0 = 0, L0 = 10, T0 = 20, Y0 = 30), gravity class, metallicity class."""
+    rows = []
+    for lab in labels:
+        m = re.match(r'^(esd|d/sd|sd)?([MLTY])(\d+(?:\.\d)?)\s*(.*)$', lab)
+        rows.append(dict(template=lab, num=10 * 'MLTY'.index(m.group(2)) + float(m.group(3)),
+                         cls=m.group(2), metal=m.group(1) or 'dwarf',
+                         gravity=m.group(4).replace('/', '-') or 'field'))
+    return pd.DataFrame(rows)
+
+
+def read_templates(x, kind='hybrid', path=None):
+    """Templates on the SPIFF channels. Returns (flux, err): DataFrames (wavelength x template).
+    The templates cover only channels >= 1.0 um; bluer channels are NaN."""
+    import zipfile
+    path = path or TEMPLATE_ZIPS[kind]
+    flux, err = {}, {}
+    with zipfile.ZipFile(path) as z:
+        for member in sorted(z.namelist()):
+            if not member.endswith('.csv'):
+                continue
+            with z.open(member) as fh:
+                d = pd.read_csv(fh, skipinitialspace=True).values.astype(float)
+            idx = np.searchsorted(x, d[:, 0] * (1 - 1e-6))
+            if not np.allclose(x[idx], d[:, 0], rtol=1e-5):
+                raise ValueError(f'{member}: wavelengths are not SPIFF channels')
+            f = np.full(len(x), np.nan); e = np.full(len(x), np.nan)
+            f[idx], e[idx] = d[:, 1], d[:, 2]
+            lab = template_label(member)
+            flux[lab], err[lab] = f, e
+    ix = pd.Index(x, name='wavelength_um')
+    return pd.DataFrame(flux, index=ix), pd.DataFrame(err, index=ix)
+
+
+def chi2_templates(F, E, T, Et, floor=0.05, min_points=55, niter=3, chunk=500):
+    """chi^2 of every spectrum against every template, best scale each, with the
+    template's own errors included: var = E^2 + (floor F)^2 + (a Et)^2.
+
+    The scale a enters the variance, so it is found by iterating the weighted
+    least-squares solution (niter times, starting from data errors only).
+    Channels where either spectrum is NaN are skipped.
+    Returns chi2 (n_obj, n_tpl), scale, npts (n_obj, n_tpl).
+    """
+    F = np.asarray(F, float); E = np.asarray(E, float)
+    parts = [_chi2_templates(F[i:i + chunk], E[i:i + chunk], T, Et, floor, min_points, niter)
+             for i in range(0, len(F), chunk)]
+    return tuple(np.concatenate(p) for p in zip(*parts))
+
+
+def _chi2_templates(F, E, T, Et, floor, min_points, niter):
+    F = np.asarray(F, float)[:, None, :]; E = np.asarray(E, float)[:, None, :]
+    T = np.asarray(T, float)[None]; Et = np.asarray(Et, float)[None]
+    ok = np.isfinite(F) & np.isfinite(E) & (E > 0) & np.isfinite(T) & np.isfinite(Et)
+    Fz, Tz = np.where(ok, F, 0.0), np.where(ok, T, 0.0)
+    base = np.where(ok, E ** 2 + (floor * Fz) ** 2, np.inf)
+    Etz = np.where(ok, Et, 0.0)
+    a = np.zeros(ok.shape[:2])
+    for _ in range(niter + 1):
+        w = 1.0 / (base + (a[..., None] * Etz) ** 2)
+        a = (Fz * Tz * w).sum(-1) / (Tz ** 2 * w).sum(-1)
+    w = 1.0 / (base + (a[..., None] * Etz) ** 2)
+    chi2 = ((Fz - a[..., None] * Tz) ** 2 * w).sum(-1)
+    npts = ok.sum(-1)
+    chi2 = np.where(npts >= min_points, chi2, np.nan)
+    return chi2, a, npts
