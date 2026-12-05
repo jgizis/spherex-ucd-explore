@@ -289,3 +289,129 @@ def _chi2_templates(F, E, T, Et, floor, min_points, niter):
     npts = ok.sum(-1)
     chi2 = np.where(npts >= min_points, chi2, np.nan)
     return chi2, a, npts
+
+
+# ---------------------------------------------------------------------------
+# photosphere + blackbody (auroral / hot- or cool-spot component)
+# ---------------------------------------------------------------------------
+
+H_PLANCK, C_LIGHT, K_BOLTZ = 6.62607015e-34, 2.99792458e8, 1.380649e-23
+
+
+def blackbody_flux(x_um, T):
+    """Surface flux pi*B_lambda(T) in W/m^2/m (same units as Diamondback), at x_um."""
+    lam = np.asarray(x_um, float) * 1e-6
+    T = np.atleast_1d(np.asarray(T, float))[:, None]
+    with np.errstate(over='ignore'):
+        return np.pi * 2 * H_PLANCK * C_LIGHT ** 2 / lam ** 5 / np.expm1(H_PLANCK * C_LIGHT / (lam * K_BOLTZ * T))
+
+
+def fit_model_plus_bb(F, E, M, B, floor=0.05, min_points=40, chunk=150):
+    """chi^2 fits of F ~ a M_m + b B_k for every model m and blackbody k (a > 0).
+
+    The 2x2 weighted least-squares problem is solved analytically for every
+    (object, model, blackbody) triple. With M and B both surface fluxes, f = b / a
+    is the blackbody's covering fraction of the visible disk.
+
+    Returns a dict of per-object arrays:
+      chi2_0, m_0, a_0          best photosphere-only fit
+      chi2_pos, m_pos, k_pos, a_pos, b_pos   best fit with b > 0 (falls back to b = 0)
+      chi2_neg, m_neg, k_neg, a_neg, b_neg   best fit with b < 0 (a 'negative
+                                 blackbody': same freedom, no physical meaning;
+                                 used as a null for how much a smooth extra term
+                                 improves an imperfect model by chance)
+      prof_pos (n_obj, n_bb)     best chi2 over models at each blackbody, b >= 0
+      npts
+    """
+    F = np.asarray(F, float); E = np.asarray(E, float)
+    M = np.asarray(M, float); B = np.asarray(B, float)
+    nm, nb = len(M), len(B)
+    MB = (M.T[:, :, None] * B.T[:, None, :]).reshape(M.shape[1], nm * nb)
+    M2, B2 = (M ** 2).T, (B ** 2).T
+    keys = ['chi2_0', 'm_0', 'a_0', 'chi2_pos', 'm_pos', 'k_pos', 'a_pos', 'b_pos',
+            'chi2_neg', 'm_neg', 'k_neg', 'a_neg', 'b_neg', 'prof_pos', 'npts']
+    out = {k: [] for k in keys}
+    for i in range(0, len(F), chunk):
+        f, e = F[i:i + chunk], E[i:i + chunk]
+        ok = np.isfinite(f) & np.isfinite(e) & (e > 0)
+        w = np.where(ok, 1.0 / np.where(ok, e ** 2 + (floor * f) ** 2, 1.0), 0.0)
+        fz = np.where(ok, f, 0.0); fw = fz * w
+        sff = (fz * fw).sum(1)
+        smm, sfm = w @ M2, fw @ M.T                 # (c, nm)
+        sbb, sfb = w @ B2, fw @ B.T                 # (c, nb)
+        smb = (w @ MB).reshape(len(f), nm, nb)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            c0 = sff[:, None] - sfm ** 2 / smm
+            det = smm[:, :, None] * sbb[:, None, :] - smb ** 2
+            a = (sfm[:, :, None] * sbb[:, None, :] - sfb[:, None, :] * smb) / det
+            b = (smm[:, :, None] * sfb[:, None, :] - smb * sfm[:, :, None]) / det
+            c2 = sff[:, None, None] - a * sfm[:, :, None] - b * sfb[:, None, :]
+        good = np.isfinite(c2) & (a > 0)
+        c0b = np.broadcast_to(c0[:, :, None], c2.shape)
+        cpos = np.where(good & (b > 0), c2, c0b)
+        cneg = np.where(good & (b < 0), c2, c0b)
+        rows = np.arange(len(f))
+        m0 = np.nanargmin(np.where(np.isfinite(c0), c0, np.inf), 1)
+        out['chi2_0'].append(c0[rows, m0]); out['m_0'].append(m0)
+        out['a_0'].append((sfm / smm)[rows, m0])
+        for tag, cc in (('pos', cpos), ('neg', cneg)):
+            flat = np.where(np.isfinite(cc), cc, np.inf).reshape(len(f), -1)
+            j = flat.argmin(1); mm, kk = np.unravel_index(j, (nm, nb))
+            bsel = b[rows, mm, kk]
+            use_bb = good[rows, mm, kk] & ((bsel > 0) if tag == 'pos' else (bsel < 0)) & (cc[rows, mm, kk] < c0b[rows, mm, kk])
+            out[f'chi2_{tag}'].append(flat[rows, j]); out[f'm_{tag}'].append(mm); out[f'k_{tag}'].append(np.where(use_bb, kk, -1))
+            out[f'a_{tag}'].append(np.where(use_bb, a[rows, mm, kk], (sfm / smm)[rows, mm]))
+            out[f'b_{tag}'].append(np.where(use_bb, b[rows, mm, kk], 0.0))
+        out['prof_pos'].append(np.nanmin(np.where(np.isfinite(cpos), cpos, np.inf), axis=1))
+        out['npts'].append(ok.sum(1))
+    res = {k: np.concatenate(v) for k, v in out.items()}
+    bad = res['npts'] < min_points
+    for k in ('chi2_0', 'chi2_pos', 'chi2_neg'):
+        res[k] = np.where(bad, np.nan, res[k])
+    return res
+
+
+# ---------------------------------------------------------------------------
+# empirical correction for the positive low-S/N bias of SPIFF channels
+# ---------------------------------------------------------------------------
+
+BIAS_SN_EDGES = np.array([0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+
+
+def calibrate_bias(F, E, pred, groups, channel_mask=None, edges=BIAS_SN_EDGES):
+    """Median (data - prediction) / error as a function of the predicted S/N.
+
+    pred should come from fits that did not use the faint channels (e.g. S/N >= 6
+    channels only), so the faint channels are an independent test of it.
+    groups: per-object labels (e.g. spectral class); one curve per label.
+    Returns {label: (snr_centres, g)}, with g in units of the quoted error,
+    forced to be non-increasing, >= 0, and 0 from the last bin on.
+    """
+    z = (F - pred) / E
+    snr = pred / E
+    if channel_mask is not None:
+        z = np.where(channel_mask[None], z, np.nan)
+    centres = np.sqrt(edges[:-1] * edges[1:])
+    out = {}
+    for lab in pd.unique(groups):
+        rows = (np.asarray(groups) == lab)[:, None]
+        g = []
+        for lo, hi in zip(edges[:-1], edges[1:]):
+            m = rows & (snr > lo) & (snr <= hi) & np.isfinite(z)
+            g.append(np.median(z[m]) if m.sum() >= 20 else np.nan)
+        g = pd.Series(g).bfill().ffill().fillna(0).to_numpy()
+        g = np.minimum.accumulate(np.clip(g, 0, None))      # non-increasing, >= 0
+        out[lab] = (np.append(centres, edges[-1]), np.append(g, 0.0))
+    return out
+
+
+def apply_bias(F, E, pred, groups, curves):
+    """Subtract the calibrated bias E * g(pred / E) from F (per object's group).
+    Below the first S/N bin the first value is used (flat extrapolation)."""
+    Fc = np.array(F, float, copy=True)
+    snr = pred / E
+    for lab, (c, g) in curves.items():
+        rows = np.asarray(groups) == lab
+        corr = np.interp(np.log(np.clip(snr[rows], 1e-3, None)), np.log(c), g, left=g[0], right=0.0)
+        Fc[rows] -= np.where(np.isfinite(corr), corr, 0.0) * E[rows]
+    return Fc
