@@ -415,3 +415,56 @@ def apply_bias(F, E, pred, groups, curves):
         corr = np.interp(np.log(np.clip(snr[rows], 1e-3, None)), np.log(c), g, left=g[0], right=0.0)
         Fc[rows] -= np.where(np.isfinite(corr), corr, 0.0) * E[rows]
     return Fc
+
+
+def fit_templates_plus_component(F, E, T, Terr, C, floor=0.05, min_points=40, niter=2):
+    """Templates + one extra additive component, with the templates' own errors.
+
+    F ~ a T_m + b C_k for every template m and component k (a > 0, b either sign
+    reported separately). The template noise enters the variance as (a0 Terr)^2,
+    with a0 the template-only scale (iterated niter times), so a noisy template
+    is not penalised as a misfit.
+    Returns dict with chi2_0, m_0 (template only), chi2_pos, m_pos, k_pos, a_pos,
+    b_pos (b > 0), chi2_neg, k_neg, b_neg (b < 0), npts; arrays over objects.
+    """
+    F = np.asarray(F, float)[:, None, :]; E = np.asarray(E, float)[:, None, :]
+    T = np.asarray(T, float)[None]; Terr = np.nan_to_num(np.asarray(Terr, float))[None]
+    C = np.asarray(C, float)
+    ok = np.isfinite(F) & np.isfinite(E) & (E > 0) & np.isfinite(T)
+    Fz, Tz = np.where(ok, F, 0.0), np.where(ok, T, 0.0)
+    base = np.where(ok, E ** 2 + (floor * Fz) ** 2, np.inf)
+    a = np.zeros(ok.shape[:2])
+    for _ in range(niter + 1):
+        w = np.where(ok, 1.0 / (base + (a[..., None] * Terr) ** 2), 0.0)
+        a = (Fz * Tz * w).sum(-1) / (Tz ** 2 * w).sum(-1)
+    w = np.where(ok, 1.0 / (base + (a[..., None] * Terr) ** 2), 0.0)       # (o, m, l)
+    sff = (Fz ** 2 * w).sum(-1); stt = (Tz ** 2 * w).sum(-1); sft = (Fz * Tz * w).sum(-1)
+    c0 = sff - sft ** 2 / stt                                              # (o, m)
+    scc = np.einsum('oml,kl->omk', w, C ** 2)
+    sfc = np.einsum('oml,kl->omk', Fz * w, C)
+    stc = np.einsum('oml,kl->omk', Tz * w, C)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        det = stt[..., None] * scc - stc ** 2
+        A = (sft[..., None] * scc - sfc * stc) / det
+        Bc = (stt[..., None] * sfc - stc * sft[..., None]) / det
+        c2 = sff[..., None] - A * sft[..., None] - Bc * sfc
+    # near-degenerate pairs (component ~ proportional to the template) give no information
+    good = np.isfinite(c2) & (A > 0) & (det > 1e-6 * stt[..., None] * scc) & (c2 >= 0)
+    c0b = np.broadcast_to(c0[..., None], c2.shape)
+    rows = np.arange(len(c2)); nm, nk = c2.shape[1:]
+    out = {'npts': ok.sum(-1).max(1)}
+    m0 = np.argmin(np.where(np.isfinite(c0), c0, np.inf), 1)
+    out['chi2_0'], out['m_0'] = c0[rows, m0], m0
+    for tag, sel in (('pos', good & (Bc > 0)), ('neg', good & (Bc < 0))):
+        cc = np.where(sel & (c2 < c0b), c2, c0b)
+        flat = np.where(np.isfinite(cc), cc, np.inf).reshape(len(cc), -1)
+        j = flat.argmin(1); mm, kk = np.unravel_index(j, (nm, nk))
+        used = sel[rows, mm, kk] & (c2[rows, mm, kk] < c0b[rows, mm, kk])
+        out[f'chi2_{tag}'] = flat[rows, j]; out[f'm_{tag}'] = mm
+        out[f'k_{tag}'] = np.where(used, kk, -1)
+        out[f'a_{tag}'] = np.where(used, A[rows, mm, kk], (sft / stt)[rows, mm])
+        out[f'b_{tag}'] = np.where(used, Bc[rows, mm, kk], 0.0)
+    bad = out['npts'] < min_points
+    for k in ('chi2_0', 'chi2_pos', 'chi2_neg'):
+        out[k] = np.where(bad, np.nan, out[k])
+    return out
