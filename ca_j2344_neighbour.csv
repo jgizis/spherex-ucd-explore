@@ -1,0 +1,15 @@
+quantity,value,source
+galaxy_ra_deg,356.1119448,LS DR10 Tractor (REX; VHS Ks-only source at 356.111971 -47.917122 agrees to 0.07 arcsec)
+galaxy_dec_deg,-47.9171135,LS DR10 Tractor
+galaxy_shape_r_arcsec,1.11,LS DR10 Tractor (extended); DES spread_model_z=0.021
+galaxy_g_AB,21.77,LS DR10
+galaxy_r_AB,20.39,LS DR10
+galaxy_i_AB,19.77,LS DR10
+galaxy_z_AB,19.39,LS DR10 (dwarf z=19.38)
+sep_from_dwarf_VHS_2011.7_arcsec,2.31,two-PSF fit (median of 6 VHS frames; PA 11-13 deg)
+sep_from_dwarf_DECam_arcsec,1.91,LS DR10 positions (PA 16 deg); stationary-background prediction 1.77
+dmag_J_vs_dwarf,3.28,two-PSF fit (2 VHS epochs)
+dmag_H_vs_dwarf,2.17,two-PSF fit (2 VHS epochs)
+dmag_Ks_vs_dwarf,1.80,two-PSF fit (2 VHS epochs)
+galaxy_flux_fraction_J/H/Ks,0.05/0.12/0.16,from dmag
+fitted_extra_component_fraction_J/H/Ks/W1/W2,0.06/0.21/0.39/0.40/0.21,CA spectrum T5 + 1646 K blackbody (hybrid templates)
